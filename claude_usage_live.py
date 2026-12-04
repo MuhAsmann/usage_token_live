@@ -130,34 +130,45 @@ class Collector:
         self.recs: list[Rec] = []
         self.unpriced: set[str] = set()
 
-    def poll(self) -> int:
+    def poll(self, paths: set[Path] | None = None) -> int:
+        """Baca baris baru. `paths` = hanya file tertentu (dari inotify); None = scan semua."""
         added = 0
-        cutoff = self.since.timestamp()
-        for root in self.roots:
-            for f in root.rglob("*.jsonl"):
-                try:
-                    st = f.stat()
-                except OSError:
-                    continue
-                if st.st_mtime < cutoff:
-                    continue
-                off = self.offsets.get(f, 0)
-                if st.st_size < off:  # file dipotong/ditulis ulang
-                    off = 0
-                if st.st_size == off:
-                    continue
-                with f.open("rb") as fh:
-                    fh.seek(off)
-                    data = fh.read()
-                # simpan offset hanya sampai baris lengkap terakhir
-                end = data.rfind(b"\n") + 1
-                self.offsets[f] = off + end
-                proj = project_name(f, root)
-                for line in data[:end].splitlines():
-                    added += self._parse(line, proj)
+        if paths is None:
+            for root in self.roots:
+                for f in root.rglob("*.jsonl"):
+                    added += self._read(f, root)
+        else:
+            for f in paths:
+                root = next((r for r in self.roots if f.is_relative_to(r)), None)
+                if root is not None:
+                    added += self._read(f, root)
         if added:
             self.recs.sort(key=lambda r: r.ts)
         return added
+
+    def _read(self, f: Path, root: Path) -> int:
+        try:
+            st = f.stat()
+        except OSError:
+            return 0
+        if st.st_mtime < self.since.timestamp():
+            return 0
+        off = self.offsets.get(f, 0)
+        if st.st_size < off:  # file dipotong/ditulis ulang
+            off = 0
+        if st.st_size == off:
+            return 0
+        try:
+            with f.open("rb") as fh:
+                fh.seek(off)
+                data = fh.read()
+        except OSError:
+            return 0
+        # simpan offset hanya sampai baris lengkap terakhir
+        end = data.rfind(b"\n") + 1
+        self.offsets[f] = off + end
+        proj = project_name(f, root)
+        return sum(self._parse(line, proj) for line in data[:end].splitlines())
 
     def _parse(self, line: bytes, proj: str) -> int:
         if b'"usage"' not in line:
@@ -197,6 +208,72 @@ class Collector:
             cost=cost, priced=priced,
         ))
         return 1
+
+
+class Watcher:
+    """Pantau folder log dengan inotify (Linux) via ctypes, tanpa library tambahan.
+    Memberi tahu file .jsonl mana yang berubah begitu kernel melaporkan penulisan."""
+
+    IN_MODIFY, IN_CLOSE_WRITE, IN_MOVED_TO, IN_CREATE = 0x2, 0x8, 0x80, 0x100
+    IN_Q_OVERFLOW, IN_ISDIR, IN_NONBLOCK = 0x4000, 0x40000000, 0o4000
+    MASK = IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE
+
+    def __init__(self, roots: list[Path]):
+        import ctypes
+        import ctypes.util
+
+        self.libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+        self.fd = self.libc.inotify_init1(self.IN_NONBLOCK)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1 gagal")
+        self.dirs: dict[int, Path] = {}
+        for root in roots:
+            self._watch_tree(root)
+
+    def _watch(self, d: Path) -> None:
+        wd = self.libc.inotify_add_watch(self.fd, os.fsencode(str(d)), self.MASK)
+        if wd >= 0:
+            self.dirs[wd] = d
+
+    def _watch_tree(self, d: Path) -> None:
+        self._watch(d)
+        for sub in d.rglob("*"):
+            if sub.is_dir():
+                self._watch(sub)
+
+    def fileno(self) -> int:
+        return self.fd
+
+    def read(self) -> set[Path] | None:
+        """File yang berubah; None = antrean kernel penuh (perlu scan ulang semua)."""
+        import struct
+
+        changed: set[Path] = set()
+        full = False
+        while True:
+            try:
+                buf = os.read(self.fd, 65536)
+            except BlockingIOError:
+                break
+            i = 0
+            while i < len(buf):
+                wd, mask, _cookie, ln = struct.unpack_from("iIII", buf, i)
+                name = buf[i + 16:i + 16 + ln].rstrip(b"\0").decode(errors="replace")
+                i += 16 + ln
+                if mask & self.IN_Q_OVERFLOW:
+                    full = True
+                    continue
+                d = self.dirs.get(wd)
+                if d is None or not name:
+                    continue
+                p = d / name
+                if mask & self.IN_ISDIR:
+                    if mask & (self.IN_CREATE | self.IN_MOVED_TO):
+                        self._watch_tree(p)  # folder sesi/subagent baru
+                        changed.update(p.rglob("*.jsonl"))
+                elif name.endswith(".jsonl"):
+                    changed.add(p)
+        return None if full else changed
 
 
 # ----------------------------------------------------------------------------
@@ -259,7 +336,7 @@ def bar(frac: float, width: int) -> str:
     return color + "█" * full + DIM + "░" * (width - full) + RESET
 
 
-def render(c: Collector, interval: float) -> str:
+def render(c: Collector, mode: str) -> str:
     now = datetime.now(timezone.utc)
     local_now = now.astimezone()
     cols = shutil.get_terminal_size((100, 40)).columns
@@ -268,7 +345,7 @@ def render(c: Collector, interval: float) -> str:
     line = DIM + "─" * W + RESET
 
     out.append(f"{BOLD}{CYAN} Claude Code — pemakaian live{RESET}   "
-               f"{DIM}{local_now:%Y-%m-%d %H:%M:%S}  ·  refresh {interval:g}s  ·  q = keluar{RESET}")
+               f"{DIM}{local_now:%Y-%m-%d %H:%M:%S}  ·  {mode}  ·  q = keluar{RESET}")
     out.append(line)
 
     recs = c.recs
@@ -351,7 +428,7 @@ def render(c: Collector, interval: float) -> str:
     out.append(f" {DIM}{'Waktu':<9}{'Model':<16}{'Proyek':<22}{'In':>7}{'Out':>7}{'CacheW':>8}{'CacheR':>8}{'Biaya':>9}{RESET}")
     rows = max(3, shutil.get_terminal_size((100, 40)).lines - len(out) - 3)
     for r in list(reversed(recs))[:rows]:
-        fresh = (now - r.ts).total_seconds() < interval * 2
+        fresh = (now - r.ts).total_seconds() < 5
         hl = BOLD + YELLOW if fresh else ""
         out.append(f" {hl}{r.ts.astimezone():%H:%M:%S} {short_model(r.model)[:15]:<16}{r.project[:21]:<22}"
                    f"{fmt_tok(r.inp):>7}{fmt_tok(r.out):>7}{fmt_tok(r.cw5 + r.cw1h):>8}{fmt_tok(r.cr):>8}"
@@ -376,9 +453,11 @@ def default_roots() -> list[Path]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Dashboard live pemakaian token/credit Claude Code")
-    ap.add_argument("-i", "--interval", type=float, default=2.0, help="detik antar refresh (default 2)")
+    ap.add_argument("-i", "--interval", type=float, default=1.0,
+                    help="detik antar redraw jam/grafik; juga jeda scan bila inotify tidak ada (default 1)")
     ap.add_argument("--days", type=int, default=7, help="rentang log yang dibaca, hari (default 7)")
     ap.add_argument("--once", action="store_true", help="cetak sekali lalu keluar")
+    ap.add_argument("--no-inotify", action="store_true", help="paksa mode polling biasa")
     args = ap.parse_args()
 
     roots = default_roots()
@@ -388,8 +467,17 @@ def main() -> None:
     c.poll()
 
     if args.once or not sys.stdout.isatty():
-        print(render(c, args.interval))
+        print(render(c, "sekali cetak"))
         return
+
+    watcher = None
+    if not args.no_inotify and sys.platform.startswith("linux"):
+        try:
+            watcher = Watcher(roots)
+        except (OSError, AttributeError):
+            watcher = None
+    mode = f"{GREEN}● realtime{RESET}{DIM} (inotify)" if watcher else f"polling {args.interval:g}s"
+    RESCAN = 30.0  # scan penuh berkala sebagai jaring pengaman
 
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd) if sys.stdin.isatty() else None
@@ -397,19 +485,27 @@ def main() -> None:
     try:
         if old:
             tty.setcbreak(fd)
+        last_scan = time.time()
         while True:
-            frame = render(c, args.interval)
+            frame = render(c, mode)
             sys.stdout.write("\033[H" + frame.replace("\n", "\033[K\n") + "\033[K\033[J")
             sys.stdout.flush()
-            deadline = time.time() + args.interval
-            while (wait := deadline - time.time()) > 0:
-                if not old:
-                    time.sleep(wait)
-                    break
-                r, _, _ = select.select([sys.stdin], [], [], wait)
-                if r and sys.stdin.read(1).lower() == "q":
-                    return
-            c.poll()
+
+            # tunggu: tombol, event file (inotify), atau tick jam berikutnya
+            srcs = ([sys.stdin] if old else []) + ([watcher] if watcher else [])
+            ready, _, _ = select.select(srcs, [], [], args.interval) if srcs else ([], [], time.sleep(args.interval))
+            if old and sys.stdin in ready and sys.stdin.read(1).lower() == "q":
+                return
+            now = time.time()
+            if watcher and watcher in ready:
+                time.sleep(0.03)  # gabungkan tulisan beruntun jadi satu redraw
+                changed = watcher.read()
+                c.poll(changed)  # None (overflow) -> scan penuh
+                if changed is None:
+                    last_scan = now
+            if not watcher or now - last_scan >= RESCAN:
+                c.poll()
+                last_scan = now
     except KeyboardInterrupt:
         pass
     finally:
@@ -417,7 +513,6 @@ def main() -> None:
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
         sys.stdout.write("\033[?25h\033[?1049l")
         sys.stdout.flush()
-
 
 if __name__ == "__main__":
     main()

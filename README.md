@@ -5,7 +5,7 @@ Dashboard terminal untuk melihat **pemakaian token dan credit Claude Code secara
 Program membaca log lokal Claude Code (`~/.claude/projects/**/*.jsonl`), menjumlahkan token per request, lalu menghitung biaya dengan harga API per model. Tidak memakai library tambahan, tidak butuh API key, dan tidak mengirim data ke mana pun.
 
 ```
- Claude Code — pemakaian live   2026-12-04 14:56:10  ·  refresh 2s  ·  q = keluar
+ Claude Code — pemakaian live   2026-12-04 14:56:10  ·  ● realtime (inotify)  ·  q = keluar
 ──────────────────────────────────────────────────────────────────────────────
                Request    Input   Output   CacheW   CacheR    Total      Biaya
  Hari ini          175      386   208.0K   852.0K    26.6M    27.7M     $16.30
@@ -26,7 +26,9 @@ Program membaca log lokal Claude Code (`~/.claude/projects/**/*.jsonl`), menjuml
 | Blok 5 jam | Rentang blok aktif, progress bar, sisa waktu, proyeksi biaya di akhir blok |
 | Sparkline | Biaya per menit selama 60 menit terakhir |
 | Model & proyek | Pemakaian hari ini per model dan per proyek |
-| Request terbaru | Daftar request terakhir; yang baru masuk disorot kuning |
+| Request terbaru | Daftar request terakhir; yang masuk dalam 5 detik terakhir disorot kuning |
+
+**Realtime:** di Linux, program memantau folder log dengan inotify. Begitu Claude Code menulis baris baru, dashboard langsung digambar ulang (deteksi < 1 ms), tanpa menunggu jeda refresh. Di sistem tanpa inotify (mis. macOS), program otomatis memakai polling tiap `--interval` detik.
 
 ## Kebutuhan
 
@@ -54,8 +56,9 @@ ln -sf "$PWD/claude_usage_live.py" ~/.local/bin/claude-usage
 ## Penggunaan
 
 ```bash
-./claude_usage_live.py             # mode live, refresh tiap 2 detik
-./claude_usage_live.py -i 5        # refresh tiap 5 detik
+./claude_usage_live.py             # mode live realtime
+./claude_usage_live.py -i 5        # jam/grafik digambar ulang tiap 5 detik
+./claude_usage_live.py --no-inotify  # paksa mode polling
 ./claude_usage_live.py --once      # cetak sekali lalu keluar
 ./claude_usage_live.py --days 30   # baca log 30 hari terakhir (default 7)
 ./claude_usage_live.py --help      # daftar opsi
@@ -69,9 +72,10 @@ Tips: jalankan di panel terminal terpisah (tmux, split di terminal) di samping s
 
 | Opsi | Default | Keterangan |
 |---|---|---|
-| `-i`, `--interval` | `2` | Detik antar refresh |
+| `-i`, `--interval` | `1` | Detik antar redraw jam/grafik; juga jeda scan bila inotify tidak tersedia |
 | `--days` | `7` | Rentang log yang dibaca (hari) |
 | `--once` | – | Cetak sekali lalu keluar (juga otomatis bila output bukan terminal) |
+| `--no-inotify` | – | Matikan inotify, pakai polling biasa |
 
 ### Lokasi log
 
@@ -84,7 +88,9 @@ Program mencari log di:
 ## Cara kerja
 
 - Tiap respons model di log berisi `message.usage`: `input_tokens`, `output_tokens`, `cache_creation` (5 menit / 1 jam), `cache_read_input_tokens`.
-- File dibaca **incremental**: tiap refresh hanya membaca baris baru, jadi tetap ringan walau log besar.
+- File dibaca **incremental**: hanya baris baru yang dibaca, jadi tetap ringan walau log besar.
+- Di Linux, inotify (lewat `ctypes`, tanpa library tambahan) memberi tahu file mana yang berubah, termasuk folder sesi/subagent baru. Scan penuh tetap dijalankan tiap 30 detik sebagai jaring pengaman.
+- Catatan: Claude Code menulis `usage` ke log saat sebuah respons selesai, jadi angka muncul per respons, bukan per token yang sedang di-stream.
 - Satu respons bisa tercatat di beberapa baris log. Program menghitungnya sekali saja (dikenali dari `message.id` + `requestId`).
 - Biaya = token × harga per juta token, dipisah per jenis (input, output, cache write 5m, cache write 1h, cache read). Mode `fast` dihitung 2×.
 - Blok 5 jam dimulai pada jam bulat pesan pertama dan berganti setelah 5 jam atau setelah jeda 5 jam tanpa aktivitas.
