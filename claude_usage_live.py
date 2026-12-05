@@ -24,8 +24,11 @@ import select
 import shutil
 import sys
 import termios
+import threading
 import time
 import tty
+import urllib.error
+import urllib.request
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -277,6 +280,141 @@ class Watcher:
 
 
 # ----------------------------------------------------------------------------
+# Limit akun (sama dengan /usage): diambil dari server Anthropic
+# ----------------------------------------------------------------------------
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+LIMIT_LABELS = {
+    "session": "Sesi 5 jam", "weekly_all": "Mingguan", "weekly_opus": "Mingguan Opus",
+    "weekly_sonnet": "Mingguan Sonnet",
+}
+
+
+def credentials_path() -> Path:
+    env = os.environ.get("CLAUDE_CONFIG_DIR")
+    base = Path(env.split(",")[0]) if env else Path.home() / ".claude"
+    return base / ".credentials.json"
+
+
+class LimitFetcher(threading.Thread):
+    """Ambil persentase limit akun (gabungan semua perangkat + claude.ai) secara berkala.
+    Token login hanya dibaca dari file kredensial Claude Code: tidak ditampilkan,
+    tidak disimpan, dan tidak di-refresh (refresh tetap urusan Claude Code)."""
+
+    def __init__(self, every: float):
+        super().__init__(daemon=True)
+        self.every = every
+        self.data: dict | None = None
+        self.fetched_at: float | None = None
+        self.error: str | None = None
+        self.wake = threading.Event()
+
+    def run(self) -> None:
+        delay = self.every
+        while True:
+            delay = self.every if self._fetch() else min(delay * 2, 600)
+            self.wake.wait(delay)
+            self.wake.clear()
+
+    def _token(self) -> str | None:
+        p = credentials_path()
+        try:
+            o = json.loads(p.read_text())["claudeAiOauth"]
+        except FileNotFoundError:
+            self.error = f"{p} tidak ada (di macOS token ada di Keychain)"
+            return None
+        except (ValueError, KeyError, OSError):
+            self.error = "file kredensial tidak terbaca"
+            return None
+        if (o.get("expiresAt") or 0) / 1000 < time.time():
+            self.error = "token login kedaluwarsa — buka/jalankan Claude Code sekali untuk memperbarui"
+            return None
+        return o.get("accessToken")
+
+    def _fetch(self) -> bool:
+        tok = self._token()
+        if not tok:
+            return False
+        req = urllib.request.Request(USAGE_URL, headers={
+            "Authorization": f"Bearer {tok}", "anthropic-beta": "oauth-2025-04-20",
+            "Accept": "application/json", "User-Agent": "claude-usage-live/1.0",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.data = json.load(r)
+            self.fetched_at = time.time()
+            self.error = None
+            return True
+        except urllib.error.HTTPError as e:
+            self.error = {401: "token ditolak (401) — buka Claude Code untuk login ulang",
+                          429: "dibatasi server (429), mencoba lagi nanti"}.get(e.code, f"HTTP {e.code}")
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            self.error = f"gagal terhubung: {getattr(e, 'reason', e)}"
+        return False
+
+
+def parse_limits(d: dict) -> list[tuple[str, float, datetime | None]]:
+    """[(label, persen, reset_at)] dari respons /api/oauth/usage."""
+    def ts(v):
+        try:
+            return datetime.fromisoformat(v) if v else None
+        except ValueError:
+            return None
+    rows = []
+    for it in d.get("limits") or []:
+        pct = it.get("percent_precise", it.get("percent"))
+        if pct is None:
+            continue
+        kind = it.get("kind") or "?"
+        label = LIMIT_LABELS.get(kind, kind.replace("_", " ").capitalize())
+        if it.get("scope"):
+            label += f" ({it['scope']})"
+        rows.append((label, float(pct), ts(it.get("resets_at"))))
+    if not rows:  # format lama
+        for key, label in (("five_hour", "Sesi 5 jam"), ("seven_day", "Mingguan"),
+                           ("seven_day_opus", "Mingguan Opus"), ("seven_day_sonnet", "Mingguan Sonnet")):
+            v = d.get(key)
+            if isinstance(v, dict) and v.get("utilization") is not None:
+                rows.append((label, float(v.get("utilization_precise", v["utilization"])), ts(v.get("resets_at"))))
+    return rows
+
+
+HARI = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"]
+
+
+def fmt_left(delta: timedelta) -> str:
+    s = max(0, int(delta.total_seconds()))
+    d, s = divmod(s, 86400)
+    h, s = divmod(s, 3600)
+    m = s // 60
+    return f"{d}h {h}j" if d else f"{h}j {m}m" if h else f"{m}m"
+
+
+def render_limits(lf: LimitFetcher, now: datetime) -> list[str]:
+    out = [f" {BOLD}Limit akun{RESET} {DIM}(semua perangkat + claude.ai, sama dengan /usage){RESET}"]
+    if lf.data is None:
+        out.append(f"   {RED}{lf.error}{RESET}" if lf.error else f"   {DIM}mengambil data…{RESET}")
+        return out
+    for label, pct, reset in parse_limits(lf.data):
+        color = GREEN if pct < 60 else YELLOW if pct < 85 else RED
+        if reset:
+            lr = reset.astimezone()
+            rs = f"reset {HARI[lr.weekday()]} {lr:%H:%M} ({fmt_left(reset - now)} lagi)"
+        else:
+            rs = ""
+        out.append(f"   {label:<16}{bar(pct / 100, 30)} {color}{pct:5.1f}%{RESET} terpakai · "
+                   f"sisa {100 - pct:.1f}%  {DIM}{rs}{RESET}")
+    ex = lf.data.get("extra_usage") or {}
+    if ex.get("is_enabled") and ex.get("utilization") is not None:
+        out.append(f"   {'Extra usage':<16}{bar(ex['utilization'] / 100, 30)} {ex['utilization']:5.1f}%")
+    rows = ((lf.data.get("seven_day_breakdown") or {}).get("rows")) or []
+    parts = [f"{r['display_name']} {r['percent_of_limit']}%" for r in rows if r.get("percent_of_limit")]
+    age = int(time.time() - lf.fetched_at) if lf.fetched_at else 0
+    note = f"diperbarui {age} dtk lalu" + (f" · {RED}{lf.error}{RESET}{DIM}" if lf.error else "")
+    out.append(f"   {DIM}{'Mingguan per sumber: ' + ', '.join(parts) + ' · ' if parts else ''}{note}{RESET}")
+    return out
+
+
+# ----------------------------------------------------------------------------
 # Tampilan
 # ----------------------------------------------------------------------------
 RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
@@ -336,7 +474,7 @@ def bar(frac: float, width: int) -> str:
     return color + "█" * full + DIM + "░" * (width - full) + RESET
 
 
-def render(c: Collector, mode: str) -> str:
+def render(c: Collector, mode: str, lf: LimitFetcher | None = None) -> str:
     now = datetime.now(timezone.utc)
     local_now = now.astimezone()
     cols = shutil.get_terminal_size((100, 40)).columns
@@ -345,8 +483,11 @@ def render(c: Collector, mode: str) -> str:
     line = DIM + "─" * W + RESET
 
     out.append(f"{BOLD}{CYAN} Claude Code — pemakaian live{RESET}   "
-               f"{DIM}{local_now:%Y-%m-%d %H:%M:%S}  ·  {mode}  ·  q = keluar{RESET}")
+               f"{DIM}{local_now:%Y-%m-%d %H:%M:%S}  ·  {mode}  ·  q keluar · r refresh limit{RESET}")
     out.append(line)
+    if lf is not None:
+        out += render_limits(lf, now)
+        out.append(line)
 
     recs = c.recs
     today0 = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
@@ -378,12 +519,12 @@ def render(c: Collector, mode: str) -> str:
         frac = elapsed / (5 * 3600)
         proj_cost = bs["cost"] / frac if frac > 0.02 else bs["cost"]
         h, rem = divmod(int(remain.total_seconds()), 3600)
-        out.append(f" {BOLD}Blok 5 jam aktif{RESET}  {bstart.astimezone():%H:%M}–{bend.astimezone():%H:%M}  "
+        out.append(f" {BOLD}Blok 5 jam (log lokal){RESET}  {bstart.astimezone():%H:%M}–{bend.astimezone():%H:%M}  "
                    f"{bar(frac, 30)}  sisa {h}j {rem // 60}m")
         out.append(f"   {int(bs['n'])} request · {fmt_tok(bs['tok'])} token · {GREEN}{fmt_usd(bs['cost'])}{RESET}"
                    f"  {DIM}→ proyeksi akhir blok ≈ {fmt_usd(proj_cost)}{RESET}")
     else:
-        out.append(f" {BOLD}Blok 5 jam{RESET}: {DIM}tidak ada blok aktif{RESET}")
+        out.append(f" {BOLD}Blok 5 jam (log lokal){RESET}: {DIM}tidak ada blok aktif{RESET}")
     out.append(line)
 
     # Sparkline per menit, 60 menit terakhir
@@ -458,6 +599,10 @@ def main() -> None:
     ap.add_argument("--days", type=int, default=7, help="rentang log yang dibaca, hari (default 7)")
     ap.add_argument("--once", action="store_true", help="cetak sekali lalu keluar")
     ap.add_argument("--no-inotify", action="store_true", help="paksa mode polling biasa")
+    ap.add_argument("--no-limit", action="store_true",
+                    help="jangan ambil limit akun dari server Anthropic (hanya log lokal, tanpa jaringan)")
+    ap.add_argument("--limit-interval", type=float, default=60.0,
+                    help="detik antar pengambilan limit akun (default 60, minimum 30)")
     args = ap.parse_args()
 
     roots = default_roots()
@@ -466,8 +611,16 @@ def main() -> None:
     c = Collector(roots, args.days)
     c.poll()
 
+    lf = None
+    if not args.no_limit:
+        lf = LimitFetcher(max(30.0, args.limit_interval))
+        if args.once or not sys.stdout.isatty():
+            lf._fetch()
+        else:
+            lf.start()
+
     if args.once or not sys.stdout.isatty():
-        print(render(c, "sekali cetak"))
+        print(render(c, "sekali cetak", lf))
         return
 
     watcher = None
@@ -487,15 +640,19 @@ def main() -> None:
             tty.setcbreak(fd)
         last_scan = time.time()
         while True:
-            frame = render(c, mode)
+            frame = render(c, mode, lf)
             sys.stdout.write("\033[H" + frame.replace("\n", "\033[K\n") + "\033[K\033[J")
             sys.stdout.flush()
 
             # tunggu: tombol, event file (inotify), atau tick jam berikutnya
             srcs = ([sys.stdin] if old else []) + ([watcher] if watcher else [])
             ready, _, _ = select.select(srcs, [], [], args.interval) if srcs else ([], [], time.sleep(args.interval))
-            if old and sys.stdin in ready and sys.stdin.read(1).lower() == "q":
-                return
+            if old and sys.stdin in ready:
+                key = sys.stdin.read(1).lower()
+                if key == "q":
+                    return
+                if key == "r" and lf:
+                    lf.wake.set()  # ambil limit akun sekarang
             now = time.time()
             if watcher and watcher in ready:
                 time.sleep(0.03)  # gabungkan tulisan beruntun jadi satu redraw

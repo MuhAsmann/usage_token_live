@@ -2,10 +2,15 @@
 
 Dashboard terminal untuk melihat **pemakaian token dan credit Claude Code secara live**.
 
-Program membaca log lokal Claude Code (`~/.claude/projects/**/*.jsonl`), menjumlahkan token per request, lalu menghitung biaya dengan harga API per model. Tidak memakai library tambahan, tidak butuh API key, dan tidak mengirim data ke mana pun.
+Program membaca log lokal Claude Code (`~/.claude/projects/**/*.jsonl`), menjumlahkan token per request, lalu menghitung biaya dengan harga API per model. Selain itu, program menampilkan **persentase limit akun** (sesi 5 jam & mingguan) yang sama dengan perintah `/usage`, berlaku gabungan untuk semua perangkat dan claude.ai. Tidak memakai library tambahan dan tidak butuh API key.
 
 ```
  Claude Code — pemakaian live   2026-12-04 14:56:10  ·  ● realtime (inotify)  ·  q = keluar
+──────────────────────────────────────────────────────────────────────────────
+ Limit akun (semua perangkat + claude.ai, sama dengan /usage)
+   Sesi 5 jam      █████████████░░░░░░░░░░░░░░░░░  45.0% terpakai · sisa 55.0%  reset Sab 14:00 (2j 16m lagi)
+   Mingguan        █████████░░░░░░░░░░░░░░░░░░░░░  31.6% terpakai · sisa 68.4%  reset Rab 05:00 (3h 17j lagi)
+   Mingguan per sumber: Claude Code 32% · diperbarui 0 dtk lalu
 ──────────────────────────────────────────────────────────────────────────────
                Request    Input   Output   CacheW   CacheR    Total      Biaya
  Hari ini          175      386   208.0K   852.0K    26.6M    27.7M     $16.30
@@ -13,7 +18,7 @@ Program membaca log lokal Claude Code (`~/.claude/projects/**/*.jsonl`), menjuml
  10 mnt             16       34    53.7K   126.7K   952.8K     1.1M      $2.28
  Burn rate: 113.3K tok/mnt · $13.67/jam (rata-rata 10 menit terakhir)
 ──────────────────────────────────────────────────────────────────────────────
- Blok 5 jam aktif  14:00–19:00  █████░░░░░░░░░░░░░░░░░░░░░░░░░  sisa 4j 3m
+ Blok 5 jam (log lokal)  14:00–19:00  █████░░░░░░░░░░░░░░░░░░░░░░░░░  sisa 4j 3m
    24 request · 2.2M token · $3.97  → proyeksi akhir blok ≈ $21.18
 ```
 
@@ -21,9 +26,10 @@ Program membaca log lokal Claude Code (`~/.claude/projects/**/*.jsonl`), menjuml
 
 | Bagian | Isi |
 |---|---|
+| Limit akun | % terpakai & sisa untuk sesi 5 jam dan mingguan, waktu reset, rincian per sumber. Gabungan **semua perangkat + claude.ai**, sama dengan `/usage` |
 | Ringkasan | Hari ini, 7 hari, dan 10 menit terakhir: jumlah request, token input/output/cache write/cache read, biaya |
 | Burn rate | Token per menit dan USD per jam (rata-rata 10 menit terakhir) |
-| Blok 5 jam | Rentang blok aktif, progress bar, sisa waktu, proyeksi biaya di akhir blok |
+| Blok 5 jam (log lokal) | Perkiraan dari log komputer ini: rentang blok, progress bar, sisa waktu, proyeksi biaya di akhir blok |
 | Sparkline | Biaya per menit selama 60 menit terakhir |
 | Model & proyek | Pemakaian hari ini per model dan per proyek |
 | Request terbaru | Daftar request terakhir; yang masuk dalam 5 detik terakhir disorot kuning |
@@ -59,12 +65,13 @@ ln -sf "$PWD/claude_usage_live.py" ~/.local/bin/claude-usage
 ./claude_usage_live.py             # mode live realtime
 ./claude_usage_live.py -i 5        # jam/grafik digambar ulang tiap 5 detik
 ./claude_usage_live.py --no-inotify  # paksa mode polling
+./claude_usage_live.py --no-limit    # tanpa limit akun (tanpa akses jaringan)
 ./claude_usage_live.py --once      # cetak sekali lalu keluar
 ./claude_usage_live.py --days 30   # baca log 30 hari terakhir (default 7)
 ./claude_usage_live.py --help      # daftar opsi
 ```
 
-Tekan `q` atau `Ctrl+C` untuk keluar.
+Tombol: `q` / `Ctrl+C` keluar, `r` ambil ulang limit akun sekarang.
 
 Tips: jalankan di panel terminal terpisah (tmux, split di terminal) di samping sesi Claude Code supaya pemakaian terlihat sambil bekerja.
 
@@ -76,6 +83,8 @@ Tips: jalankan di panel terminal terpisah (tmux, split di terminal) di samping s
 | `--days` | `7` | Rentang log yang dibaca (hari) |
 | `--once` | – | Cetak sekali lalu keluar (juga otomatis bila output bukan terminal) |
 | `--no-inotify` | – | Matikan inotify, pakai polling biasa |
+| `--no-limit` | – | Jangan ambil limit akun dari server; hanya log lokal, tanpa jaringan |
+| `--limit-interval` | `60` | Detik antar pengambilan limit akun (minimum 30) |
 
 ### Lokasi log
 
@@ -95,6 +104,16 @@ Program mencari log di:
 - Biaya = token × harga per juta token, dipisah per jenis (input, output, cache write 5m, cache write 1h, cache read). Mode `fast` dihitung 2×.
 - Blok 5 jam dimulai pada jam bulat pesan pertama dan berganti setelah 5 jam atau setelah jeda 5 jam tanpa aktivitas.
 
+## Limit akun
+
+Persentase limit tidak ada di log lokal, jadi diambil dari server Anthropic (`https://api.anthropic.com/api/oauth/usage`), sumber yang sama dengan `/usage` di Claude Code. Karena limit dihitung per akun, angka ini sudah mencakup pemakaian di semua komputer dan claude.ai: cukup buka dashboard di satu komputer.
+
+- **Tidak memakan token/kuota.** Ini hanya permintaan status, bukan memanggil model.
+- **Autentikasi:** memakai token login Claude Code dari `~/.claude/.credentials.json` (atau `$CLAUDE_CONFIG_DIR/.credentials.json`). Token tidak ditampilkan, tidak disimpan ulang, dan tidak di-refresh oleh program ini; refresh tetap dilakukan Claude Code. Bila token kedaluwarsa, buka Claude Code sekali.
+- **Frekuensi:** tiap 60 detik di thread terpisah (tekan `r` untuk ambil sekarang). Saat gagal, jeda dilipatgandakan sampai maks. 10 menit.
+- **macOS:** Claude Code menyimpan token di Keychain, bukan di file, sehingga bagian ini menampilkan pesan "tidak ada". Bagian lain tetap berjalan.
+- Endpoint ini tidak didokumentasikan resmi untuk pihak ketiga; bila Anthropic mengubahnya, bagian limit bisa berhenti bekerja tanpa mengganggu bagian lain. Pakai `--no-limit` untuk mematikannya.
+
 ## Mengubah harga
 
 Tabel harga ada di variabel `PRICES` di bagian atas `claude_usage_live.py` (USD per 1 juta token):
@@ -109,6 +128,6 @@ Model dicocokkan dengan prefix terpanjang. Model yang belum ada di tabel ditanda
 ## Batasan
 
 - Angka USD adalah **ekuivalen harga API**. Untuk pengguna langganan Pro/Max, angka ini estimasi nilai pemakaian, bukan tagihan.
-- **Persentase sisa limit** langganan (seperti di `/usage`) tidak ditampilkan, karena datanya hanya ada di server Anthropic.
-- Blok 5 jam dihitung sendiri dari log, bisa sedikit berbeda dengan hitungan resmi.
+- Token, biaya, dan blok 5 jam lokal hanya dari log komputer ini. Yang mencakup semua perangkat hanya bagian **Limit akun**.
+- Blok 5 jam lokal dihitung sendiri dari log; waktu reset resmi ada di bagian Limit akun.
 - Hanya pemakaian Claude Code di mesin ini yang terhitung; pemakaian claude.ai (web/app) tidak tercatat di log lokal.
